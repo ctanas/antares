@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Claudiu
 
 ;; Author: Claudiu
-;; Version: 0.4.0
+;; Version: 0.5.0
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: convenience, writing, wp
 ;; URL: https://github.com/ctanas/antares
