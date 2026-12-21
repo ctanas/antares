@@ -12,7 +12,7 @@ Antares is a minor mode for focused, distraction-free writing in Emacs. It keeps
 - **Top breathing room** — a configurable number of blank lines is added above the buffer content via an overlay (never written to the file)
 - **Typewriter scrolling** — the current line stays vertically centered at all times; as you write and press Enter, text scrolls upward, exactly like paper feeding through a typewriter
 - **Paragraph focus** — all paragraphs except the one point is in are faded to a dimmer color, keeping your eye on what you are writing (paragraphs are separated by blank lines)
-- **Margin notes** — notes are shown beside the text in the right margin, Tufte style, with a superscript number marking their place
+- **Margin notes** — notes are shown beside the text in the right margin, Tufte style, with a superscript number marking their place, or with no number at all
 - **Word and character count** — current totals are shown in the mode line; set a word or character goal and the mode line appends progress as a percentage
 
 All changes are fully restored when the mode is turned off, including when it is turned off by a change of major mode or by `revert-buffer`.
@@ -51,24 +51,31 @@ To enable automatically for a specific mode:
 ### Margin notes
 
 ```
-M-x antares-insert-note   type a note in the minibuffer; it is inserted at point
-M-x antares-edit-note     edit the note next to point in the minibuffer
-M-x antares-toggle-notes  hide all notes in the buffer, or show them again
+M-x antares-insert-note       type a note in the minibuffer; it is inserted at point
+C-u M-x antares-insert-note   the same, for an unnumbered note
+M-x antares-edit-note         edit the note next to point in the minibuffer
+M-x antares-toggle-notes      hide all notes in the buffer, or show them again
 ```
 
-A note is stored in the text as an Org inline footnote, `[fn:: Your note.]`, so the file stays plain text and Org exports it as a real footnote. In `antares-mode` each note shows in the text as a small red superscript number, and its text is wrapped beside that line in the right margin:
+A note is stored in the text as an Org inline footnote, `[fn:: Your note.]`, so the file stays plain text and Org exports it as a real footnote. In `antares-mode` each note shows in the text as a small red superscript number, and its text is wrapped beside that line in the right margin.
+
+An unnumbered note, `[fm:: Your note.]`, is what Tufte calls a margin note. Nothing marks it in the text, and its text sits in the margin with no number:
 
 ```
   The first line has a note¹ right here.            ¹ Tufte puts notes beside
                                                     the text they explain.
+  This line has an unnumbered note.                 Margin notes need no
+                                                    number.
 ```
 
 - Notes already in a file are shown in the margin as soon as the mode is on. Labelled notes, `[fn:label: text]`, work too; ordinary references such as `[fn:1]` are left alone.
+- Unnumbered notes don't take a number, so the numbered notes around them count 1, 2, 3 as if they weren't there. Org doesn't know the `[fm:: …]` syntax, so it exports an unnumbered note as plain text, brackets and all.
 - In a graphical frame, notes are drawn as images by default, so their lines can sit closer together than the lines of text beside them (see `antares-note-style`). In a terminal they are drawn as text.
 - When notes would overlap, a note starts below the previous one.
 - Notes outside the current paragraph are dimmed along with the text; their numbers stay red.
-- Click a note in the margin to edit it. Clearing its text deletes it.
-- Backspace right after a note's number (or `C-d` right before it) deletes the whole note. Undo brings it back.
+- Click a note in the margin to edit that exact note, even when several notes are adjacent. Clearing its text deletes it. With the keyboard, `antares-edit-note` chooses the note at point or the closest one in the same paragraph. Notes can span lines within a paragraph. Brackets must balance and blank lines are rejected.
+- Backspace after a number or `C-d` before it deletes the whole numbered note. Undo brings it back. Unnumbered notes take no room in the text, so these keys skip them and delete the adjacent visible character. Click an unnumbered note and clear it to delete it.
+- Numeric prefixes count a visible note number as one character. Word deletion (`M-d` and `M-DEL`) and `C-k` treat a visible number as a unit. All of these preserve unnumbered and hidden notes. When notes are displayed inline, ordinary Emacs editing applies.
 - If the right margin is too narrow (see `antares-note-min-width`), or in a second window on the same buffer, notes are shown inline as plain text.
 - `antares-toggle-notes` hides every note in the buffer, numbers included, so the text reads as if the notes weren't there; run it again to show them. Hidden notes stay in the file, stay hidden across `revert-buffer`, and take no room: backspace or `C-d` next to one deletes the visible character beside it, not the note.
 
@@ -83,7 +90,7 @@ None of these commands is bound to a key by default. To bind them:
 
 ### Goals
 
-Antares always shows `C:N W:M` (characters and words) in the mode line while the mode is active. The character count includes spaces but not line breaks, like the "characters with spaces" figure in word processors. The counts include the text of notes. When the buffer is narrowed, both counts cover only the visible part. Set a goal to see progress as a percentage alongside:
+Antares always shows `C:N W:M` (characters and words) in the mode line while the mode is active. The character count includes spaces but not line breaks, like the "characters with spaces" figure in word processors. The counts include the text of notes, but not their markup (`[fn::` and `]`). When the buffer is narrowed, both counts cover only the visible part. Set a goal to see progress as a percentage alongside:
 
 ```
 M-x antares-target-words RET 1500 RET   set a 1500-word goal
@@ -153,7 +160,7 @@ Set to `nil` to allow normal Emacs scrolling while keeping the other antares fea
 ### `antares-typewriter-skip-commands`
 
 **Type:** list of symbols
-**Default:** `'(scroll-left scroll-right recenter-top-bottom scroll-bar-toolkit-scroll scroll-bar-drag scroll-bar-scroll-up scroll-bar-scroll-down mouse-drag-region mouse-set-point mouse-set-region mouse-save-then-kill)`
+**Default:** `'(scroll-left scroll-right recenter-top-bottom scroll-bar-toolkit-scroll scroll-bar-drag scroll-bar-scroll-up scroll-bar-scroll-down mouse-drag-region mouse-set-point mouse-set-region mouse-save-then-kill antares-margin-click)`
 
 Commands that do **not** trigger typewriter re-centering. Scroll bar and horizontal scroll commands are listed so you can freely scroll to read earlier text, mouse commands so the text doesn't jump under the mouse while you click or select, and `recenter-top-bottom` so `C-l` keeps cycling between top, middle and bottom.
 
@@ -217,7 +224,7 @@ Major modes (or their derivatives) in which `global-antares-mode` activates. Eac
 **Type:** boolean
 **Default:** `t`
 
-When non-nil, inline notes (`[fn:: text]`) are shown in the right margin. Set to `nil` to leave them inline as plain text.
+When non-nil, inline notes (`[fn:: text]` and `[fm:: text]`) are shown in the right margin. Set to `nil` to leave them inline as plain text.
 
 ---
 
@@ -226,7 +233,7 @@ When non-nil, inline notes (`[fn:: text]`) are shown in the right margin. Set to
 **Type:** non-negative integer
 **Default:** `20`
 
-The narrowest room, in columns, that notes are shown in. The room is the right margin minus 3 columns of spacing. With `antares-body-width` at 80, a frame about 130 columns wide or wider has enough room for the default.
+The narrowest room, in columns, that notes are shown in. The room is the right margin minus 3 columns of spacing. At least one column must be available, even if the minimum is set to zero. With `antares-body-width` at 80, a frame about 130 columns wide or wider has enough room for the default.
 
 ---
 
@@ -311,6 +318,14 @@ To change only the dim color without touching other faces:
 ```elisp
 (with-eval-after-load 'antares
   (set-face-attribute 'antares-dim nil :foreground "#3a3a3a"))
+```
+
+## Tests
+
+From the repository root, run the ERT suite in a clean Emacs session.
+
+```sh
+emacs -Q --batch -l ./antares.el -l test/antares-tests.el -f ert-run-tests-batch-and-exit
 ```
 
 ## License

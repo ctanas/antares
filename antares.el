@@ -41,12 +41,12 @@
 ;;
 ;; Margin notes show Org inline footnotes, [fn:: text], Tufte style: a
 ;; superscript number in the text and the note beside it in the right
-;; margin.
+;; margin.  Unnumbered notes, [fm:: text], show only in the margin.
 ;;
 ;; Usage:
 ;;   M-x antares-mode          toggle in current buffer
 ;;   M-x global-antares-mode   toggle in buffers matching `antares-global-modes'
-;;   M-x antares-insert-note   insert a margin note at point
+;;   M-x antares-insert-note   insert a margin note at point (C-u: unnumbered)
 ;;   M-x antares-edit-note     edit (or, by clearing it, delete) a note
 ;;   M-x antares-toggle-notes  hide all notes, or show them again
 ;;   M-x antares-target-words  set a word goal, shown in the mode line
@@ -156,8 +156,9 @@ point where it is so you can read elsewhere and return."
   "When non-nil, show inline notes in the right margin, Tufte style.
 A note is an Org inline footnote, [fn:: TEXT] or [fn:LABEL: TEXT].  In
 the text it shows as a superscript number, and its TEXT is shown beside
-that line in the right margin.  Insert notes with `antares-insert-note'
-and change them with `antares-edit-note'."
+that line in the right margin.  An unnumbered note, [fm:: TEXT], shows
+nothing in the text and its TEXT without a number.  Insert notes with
+`antares-insert-note' and change them with `antares-edit-note'."
   :type 'boolean
   :group 'antares)
 
@@ -236,6 +237,10 @@ Tufte red, #a00000, on light backgrounds; a lighter red on dark ones."
       (define-key map (vector 'remap cmd) #'antares-delete-backward-char))
     (dolist (cmd '(delete-char delete-forward-char org-delete-char))
       (define-key map (vector 'remap cmd) #'antares-delete-char))
+    (define-key map [remap kill-word] #'antares-kill-word)
+    (define-key map [remap backward-kill-word] #'antares-backward-kill-word)
+    (dolist (cmd '(kill-line kill-visual-line org-kill-line))
+      (define-key map (vector 'remap cmd) #'antares-kill-line))
     ;; Emacs 28 and later scroll with the wheel over margins by themselves.
     (when (and (< emacs-major-version 28) (boundp 'mouse-wheel-down-event))
       (with-no-warnings
@@ -312,6 +317,16 @@ line, so a line prefix there would show on it as well.")
   "Inputs of the last note layout, or nil when notes are shown inline.
 See `antares--render-notes'.")
 
+(defvar-local antares--note-areas nil
+  "Parts of the buffer whose notes are laid out in the margin.
+A list of (OUTER-BEG INNER-BEG INNER-END OUTER-END).  Notes between the
+outer bounds are laid out.  While point and the window start stay
+between inner bounds, no other text can be on screen.")
+
+(defvar-local antares--note-folds nil
+  "Visibility of the text in `antares--note-areas' at the last layout.
+See `antares--folds'.")
+
 (defvar-local antares--stats ""
   "Mode-line string showing character and word counts.")
 
@@ -353,27 +368,57 @@ so the text area itself comes out `antares-body-width' columns wide."
          (available (- (window-total-width win) decorations)))
     (max 0 (/ (- available (antares--scaled-body-width)) 2))))
 
+(defvar antares--min-margins (cons 0 0)
+  "Unique value inherited by windows split while Antares is active.")
+
+(defun antares--saved-window (win)
+  "Return WIN's original settings, including inherited Antares margins."
+  (let ((saved (window-parameter win 'antares)))
+    (cond
+     ((consp saved) saved)
+     ;; Splitting copies margins, fringes and the min-margins parameter
+     ;; but not our saved settings.  Older versions only recorded t.
+     ((or saved (eq (window-parameter win 'min-margins) antares--min-margins))
+      (with-current-buffer (window-buffer win)
+        (list (current-buffer) (cons left-margin-width right-margin-width)
+              (list left-fringe-width right-fringe-width fringes-outside-margins)
+              nil))))))
+
 (defun antares--apply-to-window (win)
   "Center the text body in WIN and hide its fringes."
+  ;; Save the window's settings once.  Switching buffers resets margins
+  ;; and nonpersistent fringes, but leaves parameters in place.
+  (let ((saved (window-parameter win 'antares)))
+    (unless (eq (car-safe saved) (current-buffer))
+      (when (consp saved) (antares--restore-window win))
+      (set-window-parameter
+       win 'antares
+       (or (antares--saved-window win)
+           (list (current-buffer) (window-margins win) (window-fringes win)
+                 (window-parameter win 'min-margins))))))
   (let ((m (antares--margin-for-window win)))
     (set-window-margins win m m))
   (set-window-fringes win 0 0)
   ;; Margins count toward a window's minimum width, so without this the
   ;; wide centering margins make `split-window' refuse side-by-side
   ;; splits ("Window too small for splitting") and block resizing.
-  (set-window-parameter win 'min-margins '(0 . 0))
-  ;; Marks the window for `antares--forget-windows'.
-  (set-window-parameter win 'antares t))
+  (set-window-parameter win 'min-margins antares--min-margins))
 
 (defun antares--restore-window (win)
-  "Reset WIN's margins and fringes to the current buffer's defaults.
-These are the values `set-window-buffer' installs, so this undoes
-`antares--apply-to-window' without having to remember prior state."
-  (set-window-margins win left-margin-width right-margin-width)
-  (set-window-fringes win left-fringe-width right-fringe-width
-                      fringes-outside-margins)
-  (set-window-parameter win 'min-margins nil)
-  (set-window-parameter win 'antares nil))
+  "Restore the settings Antares replaced in WIN.
+Keep the new buffer's margins and fringes after a buffer switch,
+except for fringes that were explicitly persistent."
+  (let* ((saved (antares--saved-window win))
+         (same (eq (car saved) (window-buffer win)))
+         (margins (nth 1 saved))
+         (fringes (nth 2 saved)))
+    (when saved
+      (when same
+        (set-window-margins win (car margins) (cdr margins)))
+      (when (or same (nth 3 fringes))
+        (apply #'set-window-fringes win fringes))
+      (set-window-parameter win 'min-margins (nth 3 saved))
+      (set-window-parameter win 'antares nil))))
 
 (defun antares--reapply ()
   "Reapply antares settings to all windows showing the current buffer."
@@ -396,10 +441,14 @@ parameters, so a window that switched to another buffer would keep the
 `min-margins' setting made by `antares--apply-to-window'.  Runs from
 the global `window-buffer-change-functions'."
   (dolist (win (window-list frame 'never))
-    (when (and (window-parameter win 'antares)
-               (not (buffer-local-value 'antares--active (window-buffer win))))
-      (set-window-parameter win 'min-margins nil)
-      (set-window-parameter win 'antares nil))))
+    (let ((saved (window-parameter win 'antares)))
+      (cond
+       ((and (consp saved) (not (eq (car saved) (window-buffer win))))
+        (antares--restore-window win))
+       ((and (not saved)
+             (eq (window-parameter win 'min-margins) antares--min-margins)
+             (not (buffer-local-value 'antares--active (window-buffer win))))
+        (set-window-parameter win 'min-margins nil))))))
 
 (defun antares--window-splittable-p (orig window &optional horizontal)
   "Call ORIG, `window-splittable-p', on WINDOW ignoring antares margins.
@@ -455,8 +504,8 @@ when the layout is recomputed."
     (with-current-buffer buf
       (when antares--active
         (antares--check-owner)
-        (antares--reapply)
-        (antares--update-top)))))
+        (antares--update-top)
+        (antares--reapply)))))
 
 ;;; Typewriter scrolling
 
@@ -590,8 +639,10 @@ this buffer stay fully readable."
 
 ;;; Margin notes
 
-(defconst antares--note-open-regexp "\\[fn:[-_[:alnum:]]*:"
-  "Regexp matching the start of an inline note, [fn:: or [fn:LABEL:.")
+(defconst antares--note-open-regexp "\\[\\(?:fn:[-_[:alnum:]]*\\|\\(fm:\\)\\):"
+  "Regexp matching the start of an inline note, [fn:: or [fn:LABEL:.
+It also matches [fm::, the start of an unnumbered note, and then
+group 1 matches.")
 
 (defconst antares--note-gap 2
   "Columns left blank between the text body and margin notes.")
@@ -603,22 +654,25 @@ not closed before the end of its paragraph."
   (save-excursion
     (save-match-data
       (goto-char start)
-      (let ((limit (save-excursion
-                     (if (re-search-forward antares--blank-line-regexp nil t)
-                         (match-beginning 0)
-                       (point-max))))
-            (depth 0)
-            close)
-        (while (and (not close) (re-search-forward "[][]" limit t))
-          (cond ((eq (char-before) ?\[) (setq depth (1+ depth)))
-                ((> depth 0) (setq depth (1- depth)))
-                (t (setq close (1- (point))))))
-        close))))
+      ;; Stop at the first closing bracket or paragraph break.  Looking
+      ;; for the paragraph end separately rescans it for every note.
+      (let ((depth 0))
+        (catch 'done
+          (while (re-search-forward
+                  (concat "[][]\\|" antares--blank-line-regexp) nil t)
+            (pcase (char-after (match-beginning 0))
+              (?\[ (setq depth (1+ depth)))
+              (?\] (if (zerop depth)
+                       (throw 'done (match-beginning 0))
+                     (setq depth (1- depth))))
+              (_ (throw 'done nil)))))))))
 
 (defun antares--notes-in (beg end)
   "Return the inline notes that start between BEG and END, in order.
-Each note is a list (OPEN START CLOSE): the positions of its opening
-`[', of the start of its text, and of its closing `]'."
+Each note is a list (OPEN START CLOSE NUMBERED): the positions of its
+opening `[', of the start of its text, and of its closing `]', and
+whether it is a numbered note, [fn:: TEXT], rather than an unnumbered
+one, [fm:: TEXT]."
   (save-excursion
     (save-match-data
       (goto-char beg)
@@ -626,9 +680,10 @@ Each note is a list (OPEN START CLOSE): the positions of its opening
         (while (re-search-forward antares--note-open-regexp end t)
           (let* ((open (match-beginning 0))
                  (start (match-end 0))
+                 (numbered (not (match-beginning 1)))
                  (close (antares--note-close start)))
             (when close
-              (push (list open start close) notes)
+              (push (list open start close numbered) notes)
               (goto-char (1+ close)))))
         (nreverse notes)))))
 
@@ -653,22 +708,21 @@ Each note is a list (OPEN START CLOSE): the positions of its opening
              (number-to-string n) ""))
 
 (defun antares--wrap (text width)
-  "Break TEXT into lines at most WIDTH characters long.
-Lines break at spaces where possible, and inside words longer than
-WIDTH.  Text properties are kept."
+  "Break TEXT into lines WIDTH display columns wide, preserving properties.
+Prefer spaces.  Keep an overwide character intact even if it cannot fit."
   (let ((len (length text))
         (start 0)
         lines)
     (while (< start len)
-      (let ((end (+ start width)))
-        (if (>= end len)
-            (setq end len)
-          ;; Break at the last space that keeps the line within WIDTH.
-          (let ((space end))
-            (while (and (> space start) (/= (aref text space) ?\s))
-              (setq space (1- space)))
-            (when (> space start)
-              (setq end space))))
+      (let ((end start) (columns 0) space)
+        (while (and (< end len)
+                    (<= (+ columns (char-width (aref text end))) width))
+          (when (eq (aref text end) ?\s) (setq space end))
+          (setq columns (+ columns (char-width (aref text end)))
+                end (1+ end)))
+        (when (and (< end len) (/= (aref text end) ?\s) space)
+          (setq end space))
+        (setq end (max (1+ start) end))
         (push (substring text start end) lines)
         (setq start end)
         (while (and (< start len) (eq (aref text start) ?\s))
@@ -714,7 +768,22 @@ that does.  Other windows show the notes inline."
 (defun antares--note-width (win)
   "Return the room for note text in WIN's right margin, or nil if too narrow."
   (let ((width (- (or (cdr (window-margins win)) 0) antares--note-gap 1)))
-    (and (>= width antares-note-min-width) width)))
+    (and (> width 0) (>= width antares-note-min-width) width)))
+
+(defun antares--note-columns (width win)
+  "Return how many characters of buffer text fit in WIDTH columns in WIN.
+WIDTH counts columns of the frame's font, but text in the margin follows
+the buffer's text scale."
+  (if (and (display-graphic-p (window-frame win))
+           (assq 'default face-remapping-alist))
+      (let ((pixels (* (+ width antares--note-gap)
+                       (frame-char-width (window-frame win))))
+            (char-width (max 1
+                             (aref (query-font (antares--font-in 'default win)) 7)
+                             (aref (query-font (antares--font-in 'antares-note win))
+                                   7))))
+        (max 1 (- (/ pixels char-width) antares--note-gap)))
+    width))
 
 (defun antares--next-screen-line (pos win)
   "Return the start of the screen line after the one starting at POS.
@@ -730,9 +799,10 @@ Lines are counted as displayed in WIN; return nil at the last line."
 (defun antares--note-text-cells (note n width dim win)
   "Return the margin cells of NOTE, numbered N, as text WIDTH columns wide.
 Each cell is a string showing one line of the note in WIN's margin.
-DIM non-nil fades the text like text outside the current paragraph;
-the number keeps its color so notes stay easy to find."
-  (let* ((number (concat (antares--number-string n win) " "))
+N nil means an unnumbered note.  DIM non-nil fades the text like text
+outside the current paragraph; the number keeps its color so notes
+stay easy to find."
+  (let* ((number (if n (concat (antares--number-string n win) " ") ""))
          (text (concat number
                        (propertize (antares--note-text note) 'face 'antares-note)))
          (gap (make-string antares--note-gap ?\s)))
@@ -777,15 +847,16 @@ buffer-local; nil when `line-spacing' has not been changed.")
        (antares--images-p win)))
 
 (defun antares--set-line-spacing (zero)
-  "Set `line-spacing' to nil if ZERO is non-nil, else restore it.
+  "Set `line-spacing' to 0 if ZERO is non-nil, else restore it.
 Emacs leaves the `line-spacing' gap blank under every screen line, in
 the margins too, and an image cannot fill it without making the line
-taller.  Notes drawn as images therefore need it gone to be continuous."
+taller.  Notes drawn as images therefore need it gone to be continuous.
+The value nil would not do: it means the frame's `line-spacing'."
   (cond
    ((and zero (not antares--saved-line-spacing))
     (setq antares--saved-line-spacing
           (cons (local-variable-p 'line-spacing) line-spacing))
-    (setq-local line-spacing nil))
+    (setq-local line-spacing 0))
    ((and (not zero) antares--saved-line-spacing)
     (if (car antares--saved-line-spacing)
         (setq-local line-spacing (cdr antares--saved-line-spacing))
@@ -800,19 +871,43 @@ taller.  Notes drawn as images therefore need it gone to be continuous."
                (mapcar (lambda (value) (ash value -8)) values))
       "#000000")))
 
+(defun antares--remapped-face (face)
+  "Return FACE as a list of faces that spells out this buffer's text scale.
+The list ends with the `default' face as remapped in this buffer, e.g.
+by `text-scale-mode', for functions that ignore the remapping."
+  (let ((remap (cdr (assq 'default face-remapping-alist))))
+    (append (unless (eq face 'default) (list face))
+            (cond ((null remap) nil)
+                  ((and (consp remap) (not (keywordp (car remap)))) remap)
+                  (t (list remap)))
+            (list 'default))))
+
+(defun antares--font-in (face win)
+  "Return the font object of FACE in WIN at this buffer's text scale."
+  (let ((faces (antares--remapped-face face))
+        ;; The remapping is spelled out in FACES; don't apply it twice.
+        (face-remapping-alist nil))
+    (font-at 0 win (propertize " " 'face faces))))
+
+(defun antares--font-attributes (font)
+  "Return the family, weight, width and slant of FONT as a list."
+  (let ((family (font-get font :family)))
+    (list (and family (format "%s" family))
+          (font-get font :weight)
+          (font-get font :width)
+          (font-get font :slant))))
+
 (defun antares--svg-key (win)
   "Return the inputs of `antares--svg-metrics' for WIN.
 They are cheap to compute, so a change in them can be checked after
 every command."
-  (let ((frame (window-frame win)))
-    (list (font-at 0 win " ")
-          (font-at 0 win (propertize " " 'face 'antares-note))
-          (mapcar (lambda (attribute)
-                    (face-attribute 'default attribute frame))
-                  '(:family :weight :width :slant))
-          (mapcar (lambda (attribute)
-                    (face-attribute 'antares-note attribute frame 'default))
-                  '(:family :weight :width :slant))
+  (let* ((frame (window-frame win))
+         (body (antares--font-in 'default win))
+         (note (antares--font-in 'antares-note win)))
+    (list body
+          note
+          (antares--font-attributes body)
+          (antares--font-attributes note)
           (face-foreground 'antares-note frame 'default)
           (face-foreground 'antares-dim frame 'default)
           (face-foreground 'antares-note-marker frame 'default)
@@ -897,7 +992,11 @@ taller."
           (when (> (hash-table-count antares--svg-widths) 20000)
             (clrhash antares--svg-widths))
           (puthash key
-                   (let ((string (propertize text 'face 'antares-note)))
+                   (let ((string (propertize
+                                  text 'face
+                                  (if (>= emacs-major-version 30)
+                                      'antares-note
+                                    (antares--remapped-face 'antares-note)))))
                      (cond
                       ;; Since Emacs 30 the width can follow this
                       ;; buffer's face remapping, e.g. `text-scale-mode'.
@@ -910,33 +1009,36 @@ taller."
 
 (defun antares--svg-lines (text indent limit metrics)
   "Break TEXT into lines at most LIMIT pixels wide.
-The first line starts INDENT pixels in.  Words wider than a line are
-cut.  Widths are measured in the note font of METRICS."
+The first line starts INDENT pixels in.  Measure with METRICS and
+split long words at the longest prefix that fits."
   (let ((space (antares--svg-text-width " " metrics))
-        (x indent)
+        (available (- limit indent))
         line lines)
     (dolist (word (split-string text " " t))
       (let ((width (antares--svg-text-width word metrics)))
-        ;; Cut a word too wide for any line into pieces that fit.
-        (while (> width limit)
-          (let ((n (max 1 (floor (* (length word) (/ (float limit) width))))))
-            (when line
-              (push (mapconcat #'identity (nreverse line) " ") lines)
-              (setq line nil))
-            (push (substring word 0 (min n (length word))) lines)
-            (setq word (substring word (min n (length word)))
+        (when (and line (> (+ space width) available))
+          (push (mapconcat #'identity (nreverse line) " ") lines)
+          (setq line nil available limit))
+        (while (and (> width available) (> (length word) 0))
+          ;; The number may leave too little room for even one glyph.
+          (let ((lo 0) (hi (length word)))
+            (while (> (- hi lo) 1)
+              (let ((mid (/ (+ lo hi) 2)))
+                (if (<= (antares--svg-text-width (substring word 0 mid) metrics)
+                        available)
+                    (setq lo mid)
+                  (setq hi mid))))
+            (when (and (zerop lo) (= available limit)) (setq lo 1))
+            (push (substring word 0 lo) lines)
+            (setq word (substring word lo)
                   width (antares--svg-text-width word metrics)
-                  x 0)))
-        (if (and line (> (+ x space width) limit))
-            (progn
-              (push (mapconcat #'identity (nreverse line) " ") lines)
-              (setq line (list word)
-                    x width))
-          (setq x (+ x (if line space 0) width))
+                  available limit)))
+        (unless (equal word "")
+          (setq available (- available width (if line space 0)))
           (push word line))))
     (when line
       (push (mapconcat #'identity (nreverse line) " ") lines))
-    (or (nreverse (delete "" lines)) (list ""))))
+    (or (nreverse lines) (list ""))))
 
 (defun antares--xml-escape (text)
   "Return TEXT with the characters special in XML escaped."
@@ -951,18 +1053,20 @@ cut.  Widths are measured in the note font of METRICS."
   "Return the margin cells of NOTE, numbered N, drawn as one SVG image.
 The lines of the note are `antares-note-line-height' apart, closer than
 the screen lines beside them, and the image is cut into one slice per
-screen line.  DIM non-nil fades the text but not the number.  METRICS
-comes from `antares--svg-metrics'."
+screen line.  N nil means an unnumbered note.  DIM non-nil fades the
+text but not the number.  METRICS comes from `antares--svg-metrics'."
   (let* ((row (plist-get metrics :row))
          (size (plist-get metrics :size))
          (step (plist-get metrics :line))
          (gap (plist-get metrics :gap))
          (width (max 1 (plist-get metrics :width)))
-         (digits (number-to-string n))
+         (digits (and n (number-to-string n)))
          ;; The number is smaller and raised, like the one in the text.
-         (number-width (* antares--marker-scale
-                          (antares--svg-text-width digits metrics)))
-         (indent (+ number-width (antares--svg-text-width " " metrics)))
+         (indent (if digits
+                     (+ (* antares--marker-scale
+                           (antares--svg-text-width digits metrics))
+                        (antares--svg-text-width " " metrics))
+                   0))
          ;; Leave a little slack: the image's text may come out a bit
          ;; wider than Emacs measures it.
          (lines (antares--svg-lines (antares--note-text note) indent
@@ -980,9 +1084,11 @@ comes from `antares--svg-metrics'."
            (format "<g %s font-size=\"%s\" fill=\"%s\">"
                    (plist-get metrics :font) size
                    (plist-get metrics (if dim :dim :fg)))
-           (format "<text x=\"%d\" y=\"%.2f\" font-size=\"%.2f\" fill=\"%s\">%s</text>"
-                   gap (- base (* 0.4 size)) (* antares--marker-scale size)
-                   (plist-get metrics :marker) digits)
+           (if digits
+               (format "<text x=\"%d\" y=\"%.2f\" font-size=\"%.2f\" fill=\"%s\">%s</text>"
+                       gap (- base (* 0.4 size)) (* antares--marker-scale size)
+                       (plist-get metrics :marker) digits)
+             "")
            (mapconcat
             (lambda (line)
               (prog1
@@ -1027,10 +1133,83 @@ of any prefix already there (e.g. from `org-indent-mode')."
                 'window win
                 'antares t))))
 
+(defun antares--area-around (pos win)
+  "Return an element of `antares--note-areas' for the text around POS in WIN.
+Distances are in screen lines, so folded text and notes take no room."
+  (save-excursion
+    (let ((height (max 1 (window-body-height win)))
+          (pos (max (point-min) (min (point-max) pos)))
+          inner-beg inner-end)
+      (goto-char pos)
+      (vertical-motion (- height) win)
+      (setq inner-beg (point))
+      (vertical-motion (* -2 height) win)
+      (let ((outer-beg (point)))
+        (goto-char pos)
+        ;; At the last line this stops at its start or its end.
+        (when (< (vertical-motion height win) height)
+          (goto-char (point-max)))
+        (setq inner-end (point))
+        (when (< (vertical-motion (* 2 height) win) (* 2 height))
+          (goto-char (point-max)))
+        (list outer-beg inner-beg inner-end (point))))))
+
+(defun antares--in-area-p (pos areas)
+  "Return non-nil if POS is between the inner bounds of one of AREAS."
+  (seq-some (lambda (area) (<= (nth 1 area) pos (nth 2 area))) areas))
+
+(defun antares--compute-note-areas (win)
+  "Return the value of `antares--note-areas' for WIN.
+Redisplay shows either the text at the window start or, if point has
+moved away from there, the text around point, so cover both."
+  (let ((areas (list (antares--area-around (window-point win) win)))
+        (start (max (point-min) (min (point-max) (window-start win)))))
+    (if (antares--in-area-p start areas)
+        areas
+      (cons (antares--area-around start win) areas))))
+
+(defun antares--areas-cover-p (win)
+  "Return non-nil if `antares--note-areas' cover what WIN can show."
+  (and (antares--in-area-p (window-point win) antares--note-areas)
+       (antares--in-area-p (max (point-min) (min (point-max) (window-start win)))
+                           antares--note-areas)))
+
+(defun antares--folds (areas)
+  "Return the places in AREAS where text becomes hidden or visible.
+Folding can change this without touching the buffer modification tick,
+and it moves the screen lines that notes are shown beside."
+  (let (folds)
+    (dolist (area areas)
+      (let ((pos (car area))
+            (end (nth 3 area))
+            (last 'none))
+        (while (< pos end)
+          (let ((hidden (and (invisible-p pos) t)))
+            (unless (eq hidden last)
+              (push (cons pos hidden) folds)
+              (setq last hidden)))
+          (setq pos (next-single-char-property-change pos 'invisible nil end)))))
+    folds))
+
+(defun antares--on-scroll (win _start)
+  "Lay out the notes that scrolling WIN brings into view.
+Commands in this buffer do that by themselves; this is for scrolling
+from elsewhere, e.g. with `scroll-other-window'."
+  (with-current-buffer (window-buffer win)
+    (when (and antares--active
+               antares--note-areas
+               (eq win (antares--notes-window))
+               (not (antares--areas-cover-p win)))
+      (condition-case err
+          (antares--render-notes)
+        (error (message "antares: %s" (error-message-string err)))))))
+
 (defun antares--note-line-specs (notes win cells)
   "Return overlay specs showing NOTES in WIN's right margin.
-CELLS is called with a note, its number and whether to dim it, and
-returns the note's margin cells, one per screen line.  Each note starts
+Notes outside `antares--note-areas' are counted but not laid out.
+CELLS is called with a note, its number (nil if it is unnumbered) and
+whether to dim it, and returns the note's margin cells, one per screen
+line.  Unnumbered notes do not count toward the numbers.  Each note starts
 beside the screen line holding its number, or below the previous note
 when that one is still running, as in Tufte's layout.  Cells that run
 past the last screen line are shown after the end of the buffer.  The
@@ -1041,10 +1220,14 @@ line when the top padding must show it (see `antares--top-note')."
         (n 0)
         prev specs overflow top-row)
     (dolist (note notes)
-      (setq n (1+ n))
+      (when (nth 3 note)
+        (setq n (1+ n)))
       (let ((open (car note)))
-        ;; Skip notes hidden by folding, e.g. under a folded Org heading.
-        (unless (invisible-p open)
+        ;; Skip notes far off screen, and notes hidden by folding, e.g.
+        ;; under a folded Org heading.
+        (when (and (seq-some (lambda (area) (<= (car area) open (nth 3 area)))
+                             antares--note-areas)
+                   (not (invisible-p open)))
           (let ((line (unless overflow
                         (let ((anchor (save-excursion
                                         (goto-char open)
@@ -1055,7 +1238,7 @@ line when the top padding must show it (see `antares--top-note')."
                             anchor))))
                 (dim (and bounds (or (< open (car bounds))
                                      (>= open (cdr bounds))))))
-            (dolist (cell (funcall cells note n dim))
+            (dolist (cell (funcall cells note (and (nth 3 note) n) dim))
               (if (and line (< line (point-max)))
                   (progn
                     (if (and padded (= line (point-min)))
@@ -1075,7 +1258,10 @@ line when the top padding must show it (see `antares--top-note')."
       (push (list (point-max) (point-max)
                   (list 'line-prefix nil
                         'wrap-prefix nil
-                        'after-string (apply #'concat (nreverse overflow))
+                        ;; Without the `cursor' property the cursor
+                        ;; would show below the note, not at point.
+                        'after-string (apply #'concat (propertize " " 'cursor t)
+                                             (nreverse overflow))
                         'window win
                         'antares t))
             specs))
@@ -1085,8 +1271,10 @@ line when the top padding must show it (see `antares--top-note')."
   "Show the buffer's notes in the right margin, or inline if there is no room.
 Notes are laid out for the window from `antares--notes-window', as
 images or as text (see `antares-note-style'), or hidden altogether
-while `antares-toggle-notes' says so.  The layout is redone only when
-its inputs changed since the last time."
+while `antares-toggle-notes' says so.  Only notes near the visible text
+are laid out, so the time this takes does not grow with the length of
+the buffer.  The layout is redone only when its inputs changed since the
+last time."
   (let* ((win (antares--notes-window))
          (hidden (and win antares--notes-hidden))
          (width (and win antares-notes (not hidden) (antares--note-width win)))
@@ -1094,29 +1282,36 @@ its inputs changed since the last time."
          ;; whatever the note style (see `antares--marker-image').
          (images (and width (antares--images-p win)))
          (svg (and images (eq antares-note-style 'svg)))
+         (columns (and width (not svg) (antares--note-columns width win)))
          (signature
           (and (or width hidden)
-               (list win width hidden antares-note-style (window-body-width win)
+               (list win width columns hidden antares-note-style
+                     (window-body-width win) (window-body-height win)
                      (buffer-modified-tick) (point-min) (point-max)
                      antares-top-lines
                      (and images (antares--svg-key win))
                      (and antares-dim-others (antares--paragraph-bounds))))))
-    (unless (equal signature antares--note-signature)
-      (setq antares--note-signature signature)
+    (unless (and (equal signature antares--note-signature)
+                 (or (null antares--note-areas)
+                     (and (antares--areas-cover-p win)
+                          (equal (antares--folds antares--note-areas)
+                                 antares--note-folds))))
       (let ((notes (and signature (antares--notes-in (point-min) (point-max))))
             (metrics (and images (antares--svg-metrics win)))
             (n 0))
         (antares--set-line-spacing (and svg notes))
         ;; Replace the notes by their numbers first: the margin layout
-        ;; depends on how the text wraps without them.
+        ;; depends on how the text wraps without them.  Unnumbered notes
+        ;; leave nothing in the text.
         (setq antares--note-body
               (antares--sync-overlays
                antares--note-body
                (mapcar (lambda (note)
-                         (setq n (1+ n))
+                         (when (nth 3 note)
+                           (setq n (1+ n)))
                          (list (nth 0 note) (1+ (nth 2 note))
                                (list 'display
-                                     (cond (hidden "")
+                                     (cond ((or hidden (not (nth 3 note))) "")
                                            (metrics (antares--marker-image n metrics))
                                            (t (antares--number-string n win)))
                                      ;; The number takes the face of the
@@ -1125,6 +1320,7 @@ its inputs changed since the last time."
                                      'face '(:underline nil :overline nil
                                              :strike-through nil :box nil)
                                      'window win
+                                     'antares-note-body t
                                      'antares t)))
                        notes)))
         ;; Take the old margin rows out of the way while measuring: they
@@ -1133,6 +1329,9 @@ its inputs changed since the last time."
         (dolist (ov antares--note-lines)
           (when (eq (overlay-buffer ov) (current-buffer))
             (delete-overlay ov)))
+        (setq antares--note-areas (and notes width
+                                       (antares--compute-note-areas win))
+              antares--note-folds (antares--folds antares--note-areas))
         (let ((layout
                (and notes width
                     (antares--note-line-specs
@@ -1141,48 +1340,60 @@ its inputs changed since the last time."
                          (lambda (note n dim)
                            (antares--note-svg-cells note n dim metrics))
                        (lambda (note n dim)
-                         (antares--note-text-cells note n width dim win)))))))
+                         (antares--note-text-cells note n columns dim win)))))))
           (setq antares--note-lines
                 (antares--sync-overlays antares--note-lines (car layout)))
           (unless (equal-including-properties (cdr layout) antares--top-note)
             (setq antares--top-note (cdr layout))
-            (antares--update-top)))))))
+            (antares--update-top))
+          (setq antares--note-signature signature))))))
 
-(defun antares--read-note (initial)
-  "Read note text in the minibuffer, starting with INITIAL."
-  (let ((text (antares--trim (read-string "Note: " initial)))
-        (depth 0))
+(defun antares--check-note-text (text)
+  "Reject TEXT that would create an incomplete inline note."
+  (when (string-match-p "\n[ \t\f\r]*\n" text)
+    (user-error "A note cannot contain a blank line"))
+  (let ((depth 0))
     (dolist (char (string-to-list text))
       (cond ((eq char ?\[) (setq depth (1+ depth)))
             ((eq char ?\]) (setq depth (1- depth))))
       (when (< depth 0)
         (user-error "Brackets in a note must balance")))
     (unless (= depth 0)
-      (user-error "Brackets in a note must balance"))
-    text))
+      (user-error "Brackets in a note must balance"))))
+
+(defun antares--read-note (initial unnumbered)
+  "Read note text starting with INITIAL, prompting for UNNUMBERED if set."
+  (antares--trim (read-string (if unnumbered "Unnumbered note: " "Note: ")
+                              initial)))
 
 (defun antares--note-near (pos)
-  "Return the note just before or after POS, else the nearest in its paragraph."
-  (let ((notes (antares--paragraph-notes pos)))
-    (or (seq-find (lambda (note) (= (1+ (nth 2 note)) pos)) notes)
-        (seq-find (lambda (note) (= (nth 0 note) pos)) notes)
-        (seq-find (lambda (note) (> (nth 0 note) pos)) notes)
-        (car (last notes)))))
+  "Return the note containing POS or the closest one in its paragraph.
+Prefer the preceding note when POS is equally close to two notes."
+  (let (best distance)
+    (dolist (note (antares--paragraph-notes pos) best)
+      (let ((d (max 0 (- (car note) pos) (- pos (1+ (nth 2 note))))))
+        (when (or (null distance) (< d distance))
+          (setq best note distance d))))))
 
 (defun antares--delete-note (note)
   "Delete NOTE from the buffer."
   (delete-region (nth 0 note) (1+ (nth 2 note)))
   (message "Note deleted (undo restores it)"))
 
-(defun antares-insert-note (text)
+(defun antares-insert-note (text &optional unnumbered)
   "Insert a note with TEXT at point.
 The note is written inline as an Org footnote, [fn:: TEXT].  In
 `antares-mode' it shows as a number in the text, with TEXT beside it
-in the right margin.  Interactively, read TEXT in the minibuffer."
-  (interactive (list (antares--read-note nil)))
+in the right margin.  With UNNUMBERED non-nil (interactively, with a
+prefix argument), insert an unnumbered note, [fm:: TEXT], instead: it
+shows only in the margin, with no number in the text or before TEXT.
+Interactively, read TEXT in the minibuffer."
+  (interactive (list (antares--read-note nil current-prefix-arg)
+                     current-prefix-arg))
+  (antares--check-note-text text)
   (if (string= text "")
       (message "Empty note not inserted")
-    (insert "[fn:: " text "]")
+    (insert (if unnumbered "[fm:: " "[fn:: ") text "]")
     (when antares--notes-hidden
       (message "Note inserted; notes are hidden (`antares-toggle-notes' shows them)"))))
 
@@ -1202,9 +1413,14 @@ nothing is shown in the margin.  The notes stay in the buffer."
 Uses the note just before or after point, else the nearest one in the
 paragraph.  Clearing the text deletes the note."
   (interactive)
-  (let* ((note (or (antares--note-near (point)) (user-error "No note here")))
-         (open (copy-marker (nth 0 note)))
-         (text (antares--read-note (antares--note-text note))))
+  (antares--edit-note (or (antares--note-near (point))
+                          (user-error "No note here"))))
+
+(defun antares--edit-note (note)
+  "Edit the specific NOTE selected by keyboard or mouse."
+  (let* ((open (copy-marker (nth 0 note)))
+         (text (antares--read-note (antares--note-text note) (not (nth 3 note)))))
+    (antares--check-note-text text)
     ;; Find the note again: the buffer may have changed while reading.
     (setq note (seq-find (lambda (n) (= (car n) open))
                          (antares--paragraph-notes open)))
@@ -1228,73 +1444,165 @@ EVENT is the mouse click."
         (mouse-set-point event)
       (select-window (posn-window posn))
       (goto-char open)
-      (antares-edit-note))))
+      (antares--edit-note
+       (or (seq-find (lambda (note) (= (car note) open))
+                     (antares--paragraph-notes open))
+           (user-error "The note is gone"))))))
 
 (defun antares--call-original (fallback)
   "Call the command the current one was remapped from, or FALLBACK."
-  (call-interactively (if (eq this-original-command this-command)
+  (call-interactively (if (or (null this-original-command)
+                              (eq this-original-command this-command))
                           fallback
                         this-original-command)))
 
-(defun antares--note-ending-at (pos)
-  "Return the note whose closing `]' is just before POS, or nil."
-  (and (eq (char-before pos) ?\])
-       (seq-find (lambda (note) (= (1+ (nth 2 note)) pos))
-                 (antares--paragraph-notes pos))))
+(defun antares--inside-note ()
+  "Return the note overlay if point is strictly inside a rendered note."
+  (let ((ov (cdr (get-char-property-and-overlay
+                  (point) 'antares-note-body (selected-window)))))
+    (and ov (< (overlay-start ov) (point)) ov)))
 
-(defun antares--note-starting-at (pos)
-  "Return the note whose opening `[' is at POS, or nil."
-  (and (eq (char-after pos) ?\[)
-       (seq-find (lambda (note) (= (nth 0 note) pos))
-                 (antares--paragraph-notes pos))))
+(defun antares--deletion-end (count words)
+  "Move COUNT visible units from point and return the resulting position.
+For WORDS use word motion.  A numbered note is one unit.  Skip over a
+zero-width note without counting the words or characters in its markup."
+  (save-excursion
+    (let ((step (if (< count 0) -1 1))
+          (left (abs count)))
+      (while (and (> left 0) (not (if (< step 0) (bobp) (eobp))))
+        (if words (forward-word step) (forward-char step))
+        (let ((note (antares--inside-note)))
+          (when note
+            (goto-char (if (< step 0) (overlay-start note) (overlay-end note))))
+          (unless (and note (equal (overlay-get note 'display) ""))
+            (setq left (1- left)))))
+      (when (and (not words) (> left 0))
+        (signal (if (< step 0) 'beginning-of-buffer 'end-of-buffer) nil))
+      (point))))
+
+(defun antares--extract-visible (beg end)
+  "Delete the text from BEG to END, except hidden notes, and return it.
+Return nil if there was nothing to delete.  A visible note number that
+END would split is deleted whole."
+  (let ((notes (seq-filter (lambda (ov)
+                             (and (overlay-get ov 'antares-note-body)
+                                  (eq (overlay-get ov 'window) (selected-window))))
+                           (overlays-in beg end)))
+        pieces)
+    (dolist (ov notes)
+      (when (and (< (overlay-start ov) end (overlay-end ov))
+                 (not (equal (overlay-get ov 'display) "")))
+        (setq end (overlay-end ov))))
+    ;; Work right to left so the remaining buffer positions stay valid.
+    (atomic-change-group
+      (dolist (ov (sort notes
+                        (lambda (a b) (> (overlay-start a) (overlay-start b)))))
+        (when (equal (overlay-get ov 'display) "")
+          (when (< (overlay-end ov) end)
+            (push (filter-buffer-substring (overlay-end ov) end t) pieces))
+          (setq end (overlay-start ov))))
+      (when (< beg end)
+        (push (filter-buffer-substring beg end t) pieces)))
+    (and pieces (apply #'concat pieces))))
+
+(defun antares--delete-visible (end kill)
+  "Delete to END, retaining hidden notes.  If KILL, save the deleted text."
+  (let* ((backward (< end (point)))
+         (text (antares--extract-visible (min end (point)) (max end (point)))))
+    (when (and kill text)
+      (if (eq last-command 'kill-region)
+          (kill-append text backward)
+        (kill-new text))
+      (setq this-command 'kill-region))))
+
+(defun antares--delete (count words fallback)
+  "Delete COUNT characters or WORDS, using FALLBACK away from notes."
+  ;; Delegate region deletion only to commands that actually perform it.
+  ;; In particular, C-d still deletes one character with an active mark.
+  (let* ((region (and (not words) (use-region-p) delete-active-region
+                      (= (prefix-numeric-value current-prefix-arg) 1)
+                      (memq this-original-command
+                            '(delete-backward-char backward-delete-char-untabify
+                              org-delete-backward-char delete-forward-char))))
+         (target (when (and antares--note-body (not region))
+                   (if words
+                       (save-excursion (forward-word count) (point))
+                     (max (point-min) (min (point-max) (+ (point) count)))))))
+    (if (and target
+             (seq-some (lambda (ov)
+                         (and (overlay-get ov 'antares-note-body)
+                              (eq (overlay-get ov 'window) (selected-window))))
+                       (overlays-in (min target (point)) (max target (point)))))
+        (progn
+          (when (antares--inside-note)
+            (user-error "Use antares-edit-note to edit this note"))
+          (antares--delete-visible (antares--deletion-end count words)
+                                   (or words current-prefix-arg)))
+      (antares--call-original fallback))))
 
 (defun antares-delete-backward-char ()
-  "Delete the character before point, or the whole note ending there.
-A note shown in the margin is a single number in the text, so it is
-deleted as a unit; undo brings it back.  Hidden notes (see
-`antares-toggle-notes') take no room, so the visible character before
-them is deleted instead."
+  "Delete backward, counting each note number as one character.
+Skip unnumbered and hidden notes, including with a prefix argument."
   (interactive)
-  (let ((note (and antares--note-signature
-                   (not current-prefix-arg)
-                   (not (use-region-p))
-                   (antares--note-ending-at (point)))))
-    (cond
-     ((not note)
-      (antares--call-original #'delete-backward-char))
-     ((not antares--notes-hidden)
-      (antares--delete-note note))
-     (t
-      (let ((pos (nth 0 note)))
-        (while (setq note (antares--note-ending-at pos))
-          (setq pos (nth 0 note)))
-        (if (> pos (point-min))
-            (delete-region (1- pos) pos)
-          (ding)))))))
+  (antares--delete (- (prefix-numeric-value current-prefix-arg))
+                   nil #'delete-backward-char))
 
 (defun antares-delete-char ()
-  "Delete the character after point, or the whole note starting there.
-A note shown in the margin is a single number in the text, so it is
-deleted as a unit; undo brings it back.  Hidden notes (see
-`antares-toggle-notes') take no room, so the visible character after
-them is deleted instead."
+  "Delete forward, counting each note number as one character.
+Skip unnumbered and hidden notes, including with a prefix argument."
   (interactive)
-  (let ((note (and antares--note-signature
-                   (not current-prefix-arg)
-                   (not (use-region-p))
-                   (antares--note-starting-at (point)))))
-    (cond
-     ((not note)
-      (antares--call-original #'delete-char))
-     ((not antares--notes-hidden)
-      (antares--delete-note note))
-     (t
-      (let ((pos (1+ (nth 2 note))))
-        (while (setq note (antares--note-starting-at pos))
-          (setq pos (1+ (nth 2 note))))
-        (if (< pos (point-max))
-            (delete-region pos (1+ pos))
-          (ding)))))))
+  (antares--delete (prefix-numeric-value current-prefix-arg) nil #'delete-char))
+
+(defun antares-kill-word ()
+  "Kill words forward without splitting notes or killing hidden notes."
+  (interactive)
+  (antares--delete (prefix-numeric-value current-prefix-arg) t #'kill-word))
+
+(defun antares-backward-kill-word ()
+  "Kill words backward without splitting notes or killing hidden notes."
+  (interactive)
+  (antares--delete (- (prefix-numeric-value current-prefix-arg))
+                   t #'backward-kill-word))
+
+(defun antares--skip-hidden-notes ()
+  "Move point past hidden notes that start at point."
+  (let (ov)
+    (while (setq ov (seq-find (lambda (ov)
+                                (and (overlay-get ov 'antares-note-body)
+                                     (eq (overlay-get ov 'window) (selected-window))
+                                     (equal (overlay-get ov 'display) "")
+                                     (= (overlay-start ov) (point))))
+                              (overlays-at (point))))
+      (goto-char (overlay-end ov)))))
+
+(defun antares-kill-line ()
+  "Kill the rest of the line without killing unnumbered or hidden notes.
+Otherwise work like the command this replaces, such as `kill-line',
+`kill-visual-line' or `org-kill-line'."
+  (interactive)
+  (let ((command (if (memq this-original-command '(nil antares-kill-line))
+                     #'kill-line
+                   this-original-command)))
+    ;; Our remapping of `kill-line' hides the one of `visual-line-mode'.
+    (when (and (eq command 'kill-line) visual-line-mode)
+      (setq command (or (lookup-key visual-line-mode-map [remap kill-line])
+                        #'kill-visual-line)))
+    (if (null antares--note-body)
+        (call-interactively command)
+      ;; When only hidden notes are left on the line, it looks like its
+      ;; end, so kill the line break as there.
+      (let ((start (point)))
+        (antares--skip-hidden-notes)
+        (unless (eolp) (goto-char start)))
+      (let* ((original filter-buffer-substring-function)
+             (filter-buffer-substring-function
+              (lambda (beg end &optional delete)
+                (let ((filter-buffer-substring-function original))
+                  (if delete
+                      (or (antares--extract-visible (min beg end) (max beg end))
+                          "")
+                    (filter-buffer-substring beg end))))))
+        (call-interactively command)))))
 
 ;; Like the commands they replace, let `delete-selection-mode' handle
 ;; an active region.
@@ -1306,6 +1614,19 @@ them is deleted instead."
 (defun antares--stats-inputs ()
   "Return the buffer state that the character and word counts depend on."
   (list (buffer-chars-modified-tick) (point-min) (point-max)))
+
+(defun antares--note-markup ()
+  "Return (CHARS . WORDS), the size of the markup of the accessible notes.
+That is what the counts must leave out to include only the notes' text:
+the brackets, the fn or fm, any label, and the space after them."
+  (let ((chars 0) (words 0))
+    (dolist (note (antares--notes-in (point-min) (point-max)))
+      (setq chars (+ chars 1 (- (nth 1 note) (nth 0 note))
+                     (save-excursion
+                       (goto-char (nth 1 note))
+                       (skip-chars-forward " \t" (nth 2 note))))
+            words (+ words (count-words (nth 0 note) (nth 1 note)))))
+    (cons chars words)))
 
 (defun antares--count-chars ()
   "Return the number of characters in the accessible text.
@@ -1323,8 +1644,9 @@ figure of word processors."
 The mode line is only forced to redraw when the formatted string has
 actually changed, to avoid extra redisplay work on every command."
   (setq antares--stats-state (antares--stats-inputs))
-  (let* ((chars (antares--count-chars))
-         (words (count-words (point-min) (point-max)))
+  (let* ((markup (antares--note-markup))
+         (chars (- (antares--count-chars) (car markup)))
+         (words (- (count-words (point-min) (point-max)) (cdr markup)))
          (pct   (cond
                  ((and antares--target-chars (> antares--target-chars 0))
                   (format " %d%%" (/ (* chars 100) antares--target-chars)))
@@ -1397,14 +1719,17 @@ removes this function from `post-command-hook'."
           (antares--check-owner)
           (antares--schedule-stats)
           (antares--update-top)
-          (antares--render-notes)
+          ;; Paging moves point.  Settle it before computing focus, but
+          ;; recenter normal edits after the notes have been laid out.
+          (let ((paging (and antares-typewriter
+                             (memq this-command antares-typewriter-page-commands))))
+            (when paging (antares--maybe-typewriter-scroll))
+            (antares--render-notes)
+            (when (and antares-typewriter (not paging))
+              (antares--maybe-typewriter-scroll)))
           (if antares-dim-others
               (antares--update-dim)
-            ;; Clear stale overlays if `antares-dim-others' was just
-            ;; turned off from elsewhere.
-            (antares--remove-dim-overlays))
-          (when antares-typewriter
-            (antares--maybe-typewriter-scroll)))
+            (antares--remove-dim-overlays)))
       (error (message "antares: %s" (error-message-string err))))))
 
 ;;; Enable / disable
@@ -1412,6 +1737,17 @@ removes this function from `post-command-hook'."
 (defun antares--turn-off ()
   "Turn off `antares-mode' in the current buffer."
   (antares-mode -1))
+
+(defun antares--hide-line-numbers ()
+  "Turn off line numbers if they are on, and remember having done so.
+Also runs at the end of `after-change-major-mode-hook', because
+`global-display-line-numbers-mode' turns them on there, after mode
+hooks have turned on `antares-mode'."
+  (when (and antares--active (bound-and-true-p display-line-numbers-mode))
+    (display-line-numbers-mode -1)
+    (setq antares--disabled-line-numbers t)))
+
+(add-hook 'after-change-major-mode-hook #'antares--hide-line-numbers 90)
 
 (defun antares--enable ()
   "Enable antares settings in the current buffer."
@@ -1426,10 +1762,7 @@ removes this function from `post-command-hook'."
     (visual-line-mode 1)
     (setq antares--enabled-visual-line t))
 
-  ;; Disable line numbers if the user had them on; remember we did so.
-  (when (bound-and-true-p display-line-numbers-mode)
-    (display-line-numbers-mode -1)
-    (setq antares--disabled-line-numbers t))
+  (antares--hide-line-numbers)
 
   ;; Paint the margins, and the fringes hidden by `antares--apply-to-window',
   ;; with `antares-margin'.  A clone already has these remappings.
@@ -1446,6 +1779,7 @@ removes this function from `post-command-hook'."
   (add-hook 'window-configuration-change-hook #'antares--reapply nil t)
   (add-hook 'window-size-change-functions      #'antares--on-size-change nil t)
   (add-hook 'text-scale-mode-hook              #'antares--reapply nil t)
+  (add-hook 'window-scroll-functions           #'antares--on-scroll nil t)
   ;; Global: tidies windows that switched to other buffers.
   (add-hook 'window-buffer-change-functions #'antares--forget-windows)
 
@@ -1475,6 +1809,7 @@ removes this function from `post-command-hook'."
   (remove-hook 'window-configuration-change-hook #'antares--reapply t)
   (remove-hook 'window-size-change-functions      #'antares--on-size-change t)
   (remove-hook 'text-scale-mode-hook              #'antares--reapply t)
+  (remove-hook 'window-scroll-functions           #'antares--on-scroll t)
   (remove-hook 'pre-command-hook                  #'antares--pre-command t)
   (remove-hook 'post-command-hook                 #'antares--post-command t)
   (remove-hook 'change-major-mode-hook            #'antares--turn-off t)
@@ -1515,6 +1850,8 @@ removes this function from `post-command-hook'."
         antares--note-body nil
         antares--note-lines nil
         antares--note-signature nil
+        antares--note-areas nil
+        antares--note-folds nil
         antares--top-note nil
         antares--owner nil)
 
@@ -1560,6 +1897,8 @@ by `org-tree-to-indirect-buffer') runs neither hook, so
           antares--note-body nil
           antares--note-lines nil
           antares--note-signature nil
+          antares--note-areas nil
+          antares--note-folds nil
           antares--top-note nil
           antares--stats-timer nil
           antares--stats-state nil
@@ -1581,7 +1920,7 @@ Centers the buffer at `antares-body-width' columns, hides fringes,
 turns on `visual-line-mode', and optionally:
 - keeps the current line vertically centered (typewriter scrolling)
 - fades every paragraph except the one point is in
-- shows inline notes, [fn:: text], in the right margin"
+- shows inline notes, [fn:: text] and [fm:: text], in the right margin"
   :lighter " Ant"
   :keymap antares-mode-map
   :group 'antares
@@ -1634,6 +1973,7 @@ non-nil the major mode must derive from one of its entries."
                 (delete '(antares-mode (" " antares--stats))
                         (default-value 'mode-line-misc-info)))
   (remove-hook 'window-buffer-change-functions #'antares--forget-windows)
+  (remove-hook 'after-change-major-mode-hook #'antares--hide-line-numbers)
   (advice-remove 'window-splittable-p #'antares--window-splittable-p)
   ;; Continue with the standard unloading.
   nil)
